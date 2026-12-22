@@ -34,7 +34,7 @@ let package = Package(
   ]
 )
 
-#if os(Windows) || os(Linux)
+#if os(Windows) || os(Linux) || V57_ANDROID
 /// Another v57 repository: GitHub's main branch, or the checkout next to this one with `V57_LOCAL=1`.
 func v57(_ name: String) -> Package.Dependency {
   Context.environment["V57_LOCAL"] == nil
