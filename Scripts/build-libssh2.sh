@@ -21,6 +21,10 @@
 # Needs Xcode, cmake and llvm-objcopy (brew install cmake llvm), git and network for the first clone.
 #
 #   Scripts/build-libssh2.sh          build
+#   Scripts/build-libssh2.sh android  build Binary/Libssh2-android.artifactbundle instead: the same sources, patches and
+#                                     prefix for Android arm64 (API 28), a static library SwiftPM links when it
+#                                     cross-compiles. Needs the NDK: ANDROID_NDK_HOME, or the one SwiftUI's
+#                                     Android/local.env names in the checkout next to this one
 #   Scripts/build-libssh2.sh clean    remove the scratch folder and the xcframework
 set -euo pipefail
 
@@ -44,6 +48,16 @@ die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
 OBJCOPY="${OBJCOPY:-$(command -v llvm-objcopy || echo /opt/homebrew/opt/llvm/bin/llvm-objcopy)}"
 CC="$(xcrun --find clang)"
+PLATFORM="${1:-apple}"
+ANDROID_API=28
+if [ "$PLATFORM" = android ]; then
+  OUT="$ROOT/Binary/Libssh2-android.artifactbundle"
+  SBOM="$ROOT/Binary/Libssh2-android.sbom.txt"
+  [ -n "${ANDROID_NDK_HOME:-}" ] || . "$ROOT/../SwiftUI/Android/scripts/env.sh"
+  NDK_BIN="$(echo "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin)"
+  [ -x "$NDK_BIN/llvm-objcopy" ] || die "no NDK at $ANDROID_NDK_HOME"
+  OBJCOPY="$NDK_BIN/llvm-objcopy"
+fi
 
 if [ "${1:-}" = clean ]; then
   rm -rf "$WORK" "$OUT" "$SBOM"
@@ -83,14 +97,23 @@ SLICES=(
   "sim-arm64|iOS|iphonesimulator|arm64|$SIM_DEPLOY"
   "macos||macosx|arm64|$MACOS_DEPLOY"
 )
+[ "$PLATFORM" = android ] && SLICES=("android|Android||arm64-v8a|$ANDROID_API")
+
+# Mach-O names start with an underscore, ELF's don't.
+if [ "$PLATFORM" = android ]; then U=""; NM="$NDK_BIN/llvm-nm"; else U="_"; NM=nm; fi
 
 build_slice() {
   local name="$1" system="$2" sdk="$3" arch="$4" deploy="$5"
   local sysroot mt="$WORK/slices/$name/mbedtls" ls="$WORK/slices/$name/libssh2"
-  sysroot="$(xcrun --sdk "$sdk" --show-sdk-path)"
-  local common=(-DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER="$CC" -DCMAKE_OSX_ARCHITECTURES="$arch"
-    -DCMAKE_OSX_DEPLOYMENT_TARGET="$deploy")
-  [ -n "$system" ] && common+=(-DCMAKE_SYSTEM_NAME="$system" -DCMAKE_OSX_SYSROOT="$sysroot")
+  local common=(-DCMAKE_BUILD_TYPE=Release)
+  if [ "$system" = Android ]; then
+    common+=(-DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" -DANDROID_ABI="$arch"
+      -DANDROID_PLATFORM="android-$deploy" -DCMAKE_POSITION_INDEPENDENT_CODE=ON)
+  else
+    sysroot="$(xcrun --sdk "$sdk" --show-sdk-path)"
+    common+=(-DCMAKE_C_COMPILER="$CC" -DCMAKE_OSX_ARCHITECTURES="$arch" -DCMAKE_OSX_DEPLOYMENT_TARGET="$deploy")
+    [ -n "$system" ] && common+=(-DCMAKE_SYSTEM_NAME="$system" -DCMAKE_OSX_SYSROOT="$sysroot")
+  fi
   rm -rf "$mt" "$ls"
 
   info "Mbed TLS $name"
@@ -106,10 +129,16 @@ build_slice() {
     -DMBEDCRYPTO_LIBRARY="$mt/install/lib/libmbedcrypto.a" >"$WORK/$name-libssh2.log" 2>&1 \
     || die "libssh2 configure $name (log: $WORK/$name-libssh2.log)"
   cmake --build "$ls" -j8 >>"$WORK/$name-libssh2.log" 2>&1 || die "libssh2 build $name (log: $WORK/$name-libssh2.log)"
-  lipo -info "$ls/src/libssh2.a" | grep -q "$arch" || die "libssh2 $name isn't $arch"
-  if nm "$ls/src/libssh2.a" 2>/dev/null | grep -qiE "OPENSSL|SSL_"; then die "libssh2 $name references OpenSSL"; fi
+  [ "$system" = Android ] || lipo -info "$ls/src/libssh2.a" | grep -q "$arch" || die "libssh2 $name isn't $arch"
+  if "$NM" "$ls/src/libssh2.a" 2>/dev/null | grep -qiE "OPENSSL|SSL_"; then die "libssh2 $name references OpenSSL"; fi
 
   local lib="$mt/install/lib" merged="$WORK/slices/$name/libssh2_all.a"
+  if [ "$system" = Android ]; then
+    { echo "create $merged"
+      for part in "$ls/src/libssh2.a" "$lib"/lib{mbedcrypto,mbedx509,mbedtls,everest,p256m}.a; do echo "addlib $part"; done
+      echo save; echo end; } | "$NDK_BIN/llvm-ar" -M || die "merging $name"
+    return
+  fi
   libtool -static -o "$merged" "$ls/src/libssh2.a" "$lib/libmbedcrypto.a" "$lib/libmbedx509.a" "$lib/libmbedtls.a" \
     "$lib/libeverest.a" "$lib/libp256m.a" 2>/dev/null || die "merging $name"
 }
@@ -121,13 +150,13 @@ done
 
 # 4. The _dbpro_ prefix, from the symbols every slice defines.
 MAP="$WORK/prefix-map.txt"
-for slice in "${SLICES[@]}"; do nm -g "$WORK/slices/${slice%%|*}/libssh2_all.a" 2>/dev/null; done | awk '{print $NF}' \
-  | grep -E '^_(mbedtls|psa|mbedcrypto|tf_psa)' | sort -u | awk '{n = $1; sub(/^_/, "_dbpro_", n); print $1, n}' >"$MAP"
+for slice in "${SLICES[@]}"; do "$NM" -g "$WORK/slices/${slice%%|*}/libssh2_all.a" 2>/dev/null; done | awk '{print $NF}' \
+  | grep -E "^$U(mbedtls|psa|mbedcrypto|tf_psa)" | sort -u | awk -v u="$U" '{print $1, u "dbpro_" substr($1, length(u) + 1)}' >"$MAP"
 info "prefixing $(wc -l <"$MAP" | tr -d ' ') Mbed TLS / PSA symbols with _dbpro_"
 for slice in "${SLICES[@]}"; do
   lib="$WORK/slices/${slice%%|*}/libssh2_all.a"
   "$OBJCOPY" --redefine-syms="$MAP" "$lib" "$lib.tmp" && mv "$lib.tmp" "$lib"
-  left=$(nm -g "$lib" | awk '$2 != "U" {print $NF}' | grep -c '^_mbedtls' || true)
+  left=$("$NM" -g "$lib" 2>/dev/null | awk '$2 != "U" {print $NF}' | grep -c "^${U}mbedtls" || true)
   [ "$left" = 0 ] || die "$left Mbed TLS symbols are still unprefixed in ${slice%%|*}"
 done
 
@@ -146,6 +175,46 @@ module CLibssh2 [system] {
 EOF
 
 rm -rf "$OUT" && mkdir -p "$(dirname "$OUT")"
+if [ "$PLATFORM" = android ]; then
+  mkdir -p "$OUT/android-arm64"
+  cp -R "$HEADERS" "$OUT/include"
+  # One folder of its own here, so the map sits at its top, where compilers look for it
+  sed 's|"\.\./|"|' "$OUT/include/CLibssh2/module.modulemap" >"$OUT/include/module.modulemap"
+  rm -r "$OUT/include/CLibssh2"
+  cp "$WORK/slices/android/libssh2_all.a" "$OUT/android-arm64/libssh2.a"
+  "$NDK_BIN/llvm-strip" --strip-debug "$OUT/android-arm64/libssh2.a"
+  cat >"$OUT/info.json" <<EOF
+{
+  "schemaVersion": "1.0",
+  "artifacts": {
+    "Libssh2": {
+      "type": "staticLibrary",
+      "version": "$LIBSSH2_VERSION",
+      "variants": [
+        {
+          "path": "android-arm64/libssh2.a",
+          "supportedTriples": ["aarch64-unknown-linux-android", "aarch64-unknown-linux-android$ANDROID_API"],
+          "staticLibraryMetadata": { "headerPaths": ["include"], "moduleMapPath": "include/module.modulemap" }
+        }
+      ]
+    }
+  }
+}
+EOF
+  {
+    echo "Libssh2-android.artifactbundle, built $(date -u +%Y-%m-%dT%H:%M:%SZ) by SSH's Scripts/build-libssh2.sh android"
+    echo "libssh2 $LIBSSH2_VERSION  commit $LIBSSH2_COMMIT  (https://github.com/libssh2/libssh2)"
+    for patch in "$PATCHES"/*.patch; do
+      echo "  patch $(basename "$patch")  sha256 $(shasum -a 256 "$patch" | cut -d' ' -f1)"
+    done
+    echo "Mbed TLS $MBEDTLS_VERSION  commit $MBEDTLS_COMMIT  (https://github.com/Mbed-TLS/mbedtls; symbols prefixed dbpro_)"
+    echo "$(basename "$ANDROID_NDK_HOME"), Android arm64, API $ANDROID_API"
+    echo "  android-arm64  sha256 $(shasum -a 256 "$OUT/android-arm64/libssh2.a" | cut -d' ' -f1)"
+  } >"$SBOM"
+  info "$OUT"
+  info "$SBOM"
+  exit 0
+fi
 xcodebuild -create-xcframework \
   -library "$WORK/slices/macos/libssh2_all.a" -headers "$HEADERS" \
   -library "$WORK/slices/ios-device/libssh2_all.a" -headers "$HEADERS" \

@@ -5,7 +5,11 @@ import Foundation
 #elseif canImport(Darwin)
   import Darwin
 #else
-  import Glibc
+  #if canImport(Android)
+    import Android
+  #else
+    import Glibc
+  #endif
 #endif
 
 #if os(Windows)
@@ -15,6 +19,21 @@ import Foundation
 #else
   public typealias SocketHandle = Int32
   public typealias PollDescriptor = pollfd
+
+  #if canImport(Android)
+  // Bionic's functions can't be named through their module (`Android.poll`), and inside `Posix` the bare name is its own.
+  private func c_poll(_ fds: UnsafeMutablePointer<pollfd>, _ count: nfds_t, _ timeout: Int32) -> Int32 { poll(fds, count, timeout) }
+  private func c_close(_ fd: Int32) -> Int32 { close(fd) }
+  private func c_shutdown(_ fd: Int32, _ how: Int32) -> Int32 { shutdown(fd, how) }
+  private func c_connect(_ fd: Int32, _ address: UnsafePointer<sockaddr>, _ length: socklen_t) -> Int32 { connect(fd, address, length) }
+  private func c_bind(_ fd: Int32, _ address: UnsafePointer<sockaddr>, _ length: socklen_t) -> Int32 { bind(fd, address, length) }
+  private func c_listen(_ fd: Int32, _ backlog: Int32) -> Int32 { listen(fd, backlog) }
+  private func c_accept(_ fd: Int32, _ address: UnsafeMutablePointer<sockaddr>, _ length: UnsafeMutablePointer<socklen_t>) -> Int32 { accept(fd, address, length) }
+  private func c_recv(_ fd: Int32, _ buffer: UnsafeMutableRawPointer, _ count: Int, _ flags: Int32) -> Int { recv(fd, buffer, count, flags) }
+  private func c_send(_ fd: Int32, _ buffer: UnsafeRawPointer, _ count: Int, _ flags: Int32) -> Int { send(fd, buffer, count, flags) }
+  private func c_write(_ fd: Int32, _ buffer: UnsafeRawPointer, _ count: Int) -> Int { write(fd, buffer, count) }
+  private func c_read(_ fd: Int32, _ buffer: UnsafeMutableRawPointer, _ count: Int) -> Int { read(fd, buffer, count) }
+  #endif
 
   /// The C library's socket calls by a name of their own: `Sockets` and `PollWaker` have methods called the same.
   enum Posix {
@@ -30,6 +49,19 @@ import Foundation
       static func send(_ fd: Int32, _ buffer: UnsafeRawPointer!, _ count: Int, _ flags: Int32) -> Int { Darwin.send(fd, buffer, count, flags) }
       static func write(_ fd: Int32, _ buffer: UnsafeRawPointer!, _ count: Int) -> Int { Darwin.write(fd, buffer, count) }
       static func read(_ fd: Int32, _ buffer: UnsafeMutableRawPointer!, _ count: Int) -> Int { Darwin.read(fd, buffer, count) }
+    #elseif canImport(Android)
+      static func poll(_ fds: UnsafeMutablePointer<pollfd>, _ count: nfds_t, _ timeout: Int32) -> Int32 { c_poll(fds, count, timeout) }
+      static func close(_ fd: Int32) -> Int32 { c_close(fd) }
+      static func shutdown(_ fd: Int32, _ how: Int32) -> Int32 { c_shutdown(fd, how) }
+      static func connect(_ fd: Int32, _ address: UnsafePointer<sockaddr>!, _ length: socklen_t) -> Int32 { c_connect(fd, address, length) }
+      static func bind(_ fd: Int32, _ address: UnsafePointer<sockaddr>!, _ length: socklen_t) -> Int32 { c_bind(fd, address, length) }
+      static func listen(_ fd: Int32, _ backlog: Int32) -> Int32 { c_listen(fd, backlog) }
+      static func accept(_ fd: Int32, _ address: UnsafeMutablePointer<sockaddr>!, _ length: UnsafeMutablePointer<socklen_t>!) -> Int32 { c_accept(fd, address, length) }
+      static func recv(_ fd: Int32, _ buffer: UnsafeMutableRawPointer!, _ count: Int, _ flags: Int32) -> Int { c_recv(fd, buffer, count, flags) }
+      // Bionic has no SO_NOSIGPIPE: a write to a closed peer must not raise SIGPIPE.
+      static func send(_ fd: Int32, _ buffer: UnsafeRawPointer!, _ count: Int, _ flags: Int32) -> Int { c_send(fd, buffer, count, flags | Int32(MSG_NOSIGNAL)) }
+      static func write(_ fd: Int32, _ buffer: UnsafeRawPointer!, _ count: Int) -> Int { c_write(fd, buffer, count) }
+      static func read(_ fd: Int32, _ buffer: UnsafeMutableRawPointer!, _ count: Int) -> Int { c_read(fd, buffer, count) }
     #else
       static func poll(_ fds: UnsafeMutablePointer<pollfd>, _ count: nfds_t, _ timeout: Int32) -> Int32 { Glibc.poll(fds, count, timeout) }
       static func close(_ fd: Int32) -> Int32 { Glibc.close(fd) }
@@ -267,7 +299,7 @@ public enum Sockets {
     hints.ai_family = AF_UNSPEC
     #if os(Windows)
       hints.ai_socktype = Int32(SOCK_STREAM)
-    #elseif canImport(Darwin)
+    #elseif canImport(Darwin) || canImport(Android)
       hints.ai_socktype = SOCK_STREAM
     #else
       hints.ai_socktype = Int32(SOCK_STREAM.rawValue)
@@ -321,7 +353,7 @@ public enum Sockets {
     hints.ai_flags = AI_PASSIVE
     #if os(Windows)
       hints.ai_socktype = Int32(SOCK_STREAM)
-    #elseif canImport(Darwin)
+    #elseif canImport(Darwin) || canImport(Android)
       hints.ai_socktype = SOCK_STREAM
     #else
       hints.ai_socktype = Int32(SOCK_STREAM.rawValue)

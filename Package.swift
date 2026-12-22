@@ -66,6 +66,12 @@ let libssh2Settings: [CSetting] =
   ].map { .define($0) } + [.unsafeFlags(["-w"])]
 let libssh2Linking: [LinkerSetting] = [.linkedLibrary("ssl"), .linkedLibrary("crypto")]
 #endif
+#if V57_ANDROID
+// Android offers apps no OpenSSL: libssh2 comes with Mbed TLS there too, prebuilt by `Scripts/build-libssh2.sh android`
+// (not in git; run it once before the first build for Android).
+package.targets.removeAll { $0.name == "Libssh2" }
+package.targets.append(.binaryTarget(name: "Libssh2", path: "Binary/Libssh2-android.artifactbundle"))
+#else
 package.targets.removeAll { $0.name == "Libssh2" }
 package.targets.append(
   .target(
@@ -79,11 +85,15 @@ package.targets.append(
     cSettings: libssh2Settings, linkerSettings: libssh2Linking))
 package.products.removeAll { $0.name == "Libssh2" }
 package.products.append(.library(name: "Libssh2", targets: ["CLibssh2"]))
+#endif
 for target in package.targets where target.name == "SSHKit" || target.name == "SSHKitTests" {
+  #if !V57_ANDROID
   target.dependencies.removeAll { "\($0)".contains("Libssh2") }
+  if target.name == "SSHKit" { target.dependencies.append("CLibssh2") }
+  #endif
   if target.name == "SSHKit" {
     target.dependencies += [
-      "CLibssh2", .product(name: "CryptoKit", package: "SwiftUI"),
+      .product(name: "CryptoKit", package: "SwiftUI"),
       .product(name: "_CryptoExtras", package: "swift-crypto"),
       .product(name: "SwiftUIPortability", package: "SwiftUI"), .product(name: "os", package: "SwiftUI"),
     ]

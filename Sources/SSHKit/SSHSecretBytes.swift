@@ -44,10 +44,20 @@ final class SSHSecretBytes: @unchecked Sendable, ContiguousBytes {
       _ = memset_s(base, buffer.count, 0, buffer.count)
     #elseif os(Windows)
       _ = RtlSecureZeroMemory(base, SIZE_T(buffer.count))
+    #elseif canImport(Android)
+      // Bionic's explicit_bzero is a macro. A call through a pointer looked up at run time can't be removed either.
+      _ = clear(base, 0, buffer.count)
     #else
       explicit_bzero(base, buffer.count)
     #endif
   }
+
+  #if canImport(Android)
+    private static let clear: @convention(c) (UnsafeMutableRawPointer, Int32, Int) -> UnsafeMutableRawPointer? = {
+      guard let symbol = dlsym(nil, "memset") else { fatalError("no memset") }
+      return unsafeBitCast(symbol, to: (@convention(c) (UnsafeMutableRawPointer, Int32, Int) -> UnsafeMutableRawPointer?).self)
+    }()
+  #endif
 
   /// Clears a working copy before it's dropped: best effort, a copy the array made earlier stays as it was.
   static func wipe(_ bytes: inout [UInt8]) {

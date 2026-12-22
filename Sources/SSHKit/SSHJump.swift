@@ -117,7 +117,7 @@ public final class SSHJump: @unchecked Sendable {
 
     private func makeSocketPair() throws {
       var ends: [Int32] = [-1, -1]
-      #if canImport(Darwin)
+      #if canImport(Darwin) || canImport(Android)
         let type = SOCK_STREAM
       #else
         let type = Int32(SOCK_STREAM.rawValue)
