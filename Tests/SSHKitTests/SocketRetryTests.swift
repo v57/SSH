@@ -26,4 +26,23 @@ struct SocketRetryTests {
       if error.isUnreachable { #expect(Date().timeIntervalSince(started) >= Sockets.unreachableRetryDelay) }
     }
   }
+
+  /// What a local port forward does: listens, is dialed, and passes bytes both ways. Accepting asks for no address,
+  /// which Android's wrapper once took for a crash.
+  @Test func aListenerAcceptsAndTalks() throws {
+    let listener = try Sockets.listen(host: "127.0.0.1", port: 0)
+    defer { Sockets.close(listener.socket) }
+    let client = try Sockets.connect(host: "127.0.0.1", port: listener.port, timeout: 5)
+    defer { Sockets.close(client) }
+    let server = try #require(Sockets.accept(listener.socket))
+    defer { Sockets.close(server) }
+    for (from, to) in [(client, server), (server, client)] {
+      let sent = [UInt8]("hello".utf8)
+      #expect(sent.withUnsafeBytes { Sockets.send(from, $0) } == .bytes(5))
+      _ = Sockets.wait(to, for: Sockets.readable, milliseconds: 5000)
+      var received = [UInt8](repeating: 0, count: 16)
+      #expect(received.withUnsafeMutableBytes { Sockets.receive(to, into: $0) } == .bytes(5))
+      #expect(Array(received.prefix(5)) == sent)
+    }
+  }
 }
